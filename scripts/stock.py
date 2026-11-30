@@ -313,7 +313,7 @@ def auto(stem: str, name: str, queries: list, dur: float, say: str) -> dict | No
     return None
 
 
-def fit(stem: str, name: str, start: float, dur: float, cx: float) -> Path:
+def fit(stem: str, name: str, start: float, dur: float, cx: float, destination: Path | None = None) -> Path:
     """Кусок клипа → вертикаль 1080×1920, 30 к/с, без звука, в материалы ролика (одним ffmpeg, память постоянная)."""
     src = folder(stem) / f"{name}.mp4"
     if not src.exists():
@@ -330,15 +330,78 @@ def fit(stem: str, name: str, start: float, dur: float, cx: float) -> Path:
     if p < QUALITY_GOOD:
         print(f"  · {name}: во весь кадр {p}p — ниже {QUALITY_GOOD}p, держи коротко и с наездом", flush=True)
     x = max(0, min(w - cw, int(round(w * cx - cw / 2))))
-    out = WORK_DIR / stem / "materials" / f"broll-{name}.mp4"
+    if start < 0 or dur <= 0 or not 0 <= cx <= 1:
+        raise StockError("Нужны положительная длина, начало ≥0 и центр кропа от 0 до 1")
+    out = destination or WORK_DIR / stem / "materials" / f"broll-{name}.mp4"
     out.parent.mkdir(parents=True, exist_ok=True)
     vf = (f"crop={cw}:{h}:{x}:0,scale=1080:1920:flags=lanczos,unsharp=5:5:0.5:5:5:0.0,fps=30,"
           f"trim=duration={dur},setpts=PTS-STARTPTS,format=yuv420p")
     ffmpeg = ffmpeg_bin()
-    subprocess.run([ffmpeg, "-v", "error", "-y", "-ss", f"{start}", "-i", str(src), "-an", "-vf", vf,
-                    "-c:v", host.video_encoder(None, ffmpeg), "-b:v", "16M", "-threads", str(host.encoder_threads()),
-                    str(out)], check=True)
+    tmp=out.with_name(f".{out.stem}.part{out.suffix}")
+    try:
+        subprocess.run([ffmpeg, "-v", "error", "-y", "-ss", f"{start}", "-i", str(src), "-an", "-vf", vf,
+                        "-c:v", host.video_encoder(None, ffmpeg), "-b:v", "16M", "-threads", str(host.encoder_threads()),
+                        str(tmp)], check=True)
+        tmp.replace(out)
+    except subprocess.CalledProcessError as e:
+        raise StockError(f"Не удалось подготовить кроп «{name}»; прежний материал сохранён") from e
+    finally:
+        tmp.unlink(missing_ok=True)
     return out
+
+
+def review(stem, name, start, dur, cx, say, why):
+    """Подготовить конкретный кроп и пять кадров для зрительного отбора. Не принять автоматически."""
+    import uuid
+    import json
+    from workflow import identity, write_json
+    require_queue("просмотр кропа стока")
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", name) or not say.strip() or not why.strip():
+        raise StockError("Нужны безопасное имя, реплика и назначение вставки")
+    license_path = folder(stem) / f"{name}.md"
+    if not license_path.is_file():
+        raise StockError("Нет источника и лицензии .md рядом со стоком")
+    src = folder(stem) / f"{name}.mp4"
+    info = probe(src)
+    sharp = sharpness(*vertical_crop(info["width"], info["height"]), 1080, 1920)
+    if sharp < QUALITY_GOOD:
+        raise StockError(f"Для нового отбора нужны ≥{QUALITY_GOOD}p по месту, здесь {sharp}p")
+    tag = uuid.uuid4().hex[:10]
+    dest = WORK_DIR / stem / "stock-review" / tag
+    dest.mkdir(parents=True, exist_ok=True)
+    out = fit(stem, name, start, dur, cx, destination=dest/"clip.mp4")
+    sheet = dest/"contact.jpg"
+    subprocess.run([ffmpeg_bin(), "-v", "error", "-y", "-i", str(out), "-vf",
+                    f"fps=5/{dur},scale=216:384,tile=5x1", "-frames:v", "1", str(sheet)], check=True)
+    row = {"id": tag, "name": name, "say": say, "why": why, "source": license_path.read_text(encoding="utf-8").strip(),
+           "source_identity": identity(src), "clip_identity": identity(out), "from": start, "duration": dur,
+           "crop_center": cx, "sharp": sharp, "status": "needs_visual_review",
+           "clip": str(out.relative_to(WORK_DIR/stem)), "sheet": str(sheet.relative_to(WORK_DIR/stem))}
+    write_json(dest/"review.json", row)
+    return row
+
+
+def accept_review(stem, review_id):
+    import projects
+    import materials
+    from workflow import read_json, write_json, identity
+    if not re.fullmatch(r"[a-f0-9]{10}", review_id):
+        raise StockError("Неверный номер просмотренного кропа")
+    path = WORK_DIR / stem / "stock-review" / review_id / "review.json"
+    row = read_json(path)
+    if not row or identity(WORK_DIR/stem/row["clip"]) != row["clip_identity"]:
+        raise StockError("Кроп отсутствует или изменился после просмотра")
+    existing = row.get("asset")
+    if not existing or identity(WORK_DIR/stem/"materials"/existing) != row["clip_identity"]:
+        added = materials.add(stem,f"broll-review-{review_id}.mp4",WORK_DIR/stem/row["clip"])
+        row["asset"] = added["name"]
+    row["status"] = "accepted"
+    write_json(path, row)
+    catalog_path = projects.of(stem).home.root / "stock-catalog.json"
+    catalog = read_json(catalog_path, {})
+    catalog[f"{stem}/{review_id}"] = {**row, "used_by": stem}
+    write_json(catalog_path, catalog)
+    return row
 
 
 def source_size(stem: str, name: str) -> tuple:
@@ -409,9 +472,20 @@ def main():
     u.add_argument("--dur", type=float, required=True)
     u.add_argument("--say", required=True)
     u.add_argument("--q", nargs="+", required=True, help="запросы по-английски, от лучшего")
+    r = sub.add_parser("review", help="точный кроп и лист пяти кадров; требует зрительного просмотра")
+    r.add_argument("stem"); r.add_argument("name")
+    r.add_argument("--from", dest="start", type=float, default=0)
+    r.add_argument("--dur", type=float, required=True); r.add_argument("--x", type=float, default=.5)
+    r.add_argument("--say", required=True); r.add_argument("--why", required=True)
+    accept = sub.add_parser("accept-review", help="после осмотра пяти кадров занести клип в каталог проекта")
+    accept.add_argument("stem"); accept.add_argument("review_id")
     a = ap.parse_args()
     try:
-        if a.cmd == "sheet":
+        if a.cmd == "review":
+            print(review(a.stem, a.name, a.start, a.dur, a.x, a.say, a.why))
+        elif a.cmd == "accept-review":
+            print(accept_review(a.stem, a.review_id))
+        elif a.cmd == "sheet":
             for q in a.queries:
                 print(f"✓ {sheet(a.stem, a.source, q)}")
         elif a.cmd == "get":

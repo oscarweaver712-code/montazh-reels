@@ -561,7 +561,8 @@ dialog.modal label.pick { display: flex; gap: 8px; align-items: baseline; margin
       <a class="poplink" href="/quick">Быстрая панель: рез пауз и субтитры без ИИ →</a>
     </div>
   </div>
-  <button type="button" class="btn rec" id="export" title="Собрать ролик со всеми правками — новой версией (через очередь, ~10 мин)">⬇ Экспорт</button>
+      <button type="button" class="btn" id="preview-short" title="Проверить первые 12 секунд со звуком до полного экспорта">▷ Проба 12 с</button>
+      <button type="button" class="btn rec" id="export" title="Собрать ролик со всеми правками — новой версией (через очередь, ~10 мин)">⬇ Экспорт</button>
 </header>
 
 <div class="mid">
@@ -2416,6 +2417,33 @@ document.addEventListener("keydown", (e) => {
 
 /* ---------- экспорт ---------- */
 $("export").addEventListener("click", runExport);
+$("preview-short").addEventListener("click", async () => {
+  if (!S.stem) return;
+  const button = $("preview-short"), stem = S.stem;
+  button.disabled = true;
+  try {
+    const r = await api("/api/studio/preview/" + encodeURIComponent(stem), { method: "POST" });
+    toast("Короткая проба в очереди. Можно продолжать работу.");
+    while (true) {
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      const q = await api("/api/studio/queue");
+      renderQueue(q);
+      if ((q.failed || []).some(x => x.job === r.job)) throw new Error("Проба не собралась — причина в очереди.");
+      if ((q.done || []).some(x => x.job === r.job)) break;
+      if (!q.pending.includes(r.job) && (!q.current || q.current.job !== r.job)) throw new Error("Задача пробы исчезла из очереди.");
+    }
+    let d = $("preview-short-dialog");
+    if (!d) {
+      d = document.createElement("dialog"); d.id = "preview-short-dialog";
+      d.innerHTML = '<form method="dialog"><button class="icon" type="submit">Закрыть</button></form><p>Короткая проба со звуком</p><video controls style="display:block;max-height:72vh;max-width:80vw"></video>';
+      document.body.appendChild(d);
+      d.addEventListener("close", () => d.querySelector("video").pause());
+    }
+    d.querySelector("video").src = "/api/studio/preview/" + encodeURIComponent(stem) + "?v=" + Date.now();
+    d.showModal();
+  } catch (err) { toast(err.message, true); }
+  finally { button.disabled = false; }
+});
 
 /* ---------- апрув ---------- */
 function mb(bytes) { return `${Math.round(bytes / 1048576)} МБ`; }
@@ -2954,7 +2982,7 @@ $("batch-start").addEventListener("click", async () => {
 
 /* ---------- очередь ---------- */
 // имя задачи очереди → по-человечески: «25-render-IMG_1799-v6» → «Сборка ролика IMG_1799 v6»
-const JOB_WORDS = [["render", "Сборка ролика"], ["prep", "Подготовка дубля"], ["transcribe", "Распознавание речи"], ["matte", "Вырезка человека"],
+const JOB_WORDS = [["preview", "Короткая проба"], ["revis", "Правки ролика"], ["render", "Сборка ролика"], ["prep", "Подготовка дубля"], ["transcribe", "Распознавание речи"], ["matte", "Вырезка человека"],
   ["page", "Графика"], ["fast", "Быстрый монтаж"], ["fetch", "Картинки для фона"], ["hq", "Дубль в высоком качестве"], ["vision", "Вырезка"],
   ["manim", "Анимация формул"], ["track", "Поиск лица"], ["master", "Звук"], ["selfcheck", "Самопроверка"], ["check", "Проверка"], ["reframe", "Перекадрирование"]];
 function jobName(job, title) {
@@ -2970,10 +2998,10 @@ function renderQueue(q) {
   $("q-state").innerHTML = cur ? `<span class="dot rec"></span>${esc(jobName(cur.job, cur.title))} · ${mmss(cur.elapsed)} <button type="button" class="icon" id="stop-job" data-job="${esc(cur.job)}">Остановить</button>`
     : q.pending.length ? (q.alive ? "ждёт своей очереди" : `<button type="button" class="icon" id="wake">Запустить очередь</button>`) : "пусто — машина свободна";
   const last = cur && cur.log && cur.log.length ? cur.log[cur.log.length - 1] : "";
-  const pct = (last.match(/(\d{1,3})%/) || [])[1];
+  const pct = cur && cur.progress ? (cur.progress.pct == null ? null : String(cur.progress.pct)) : (last.match(/(\d{1,3})%/) || [])[1];
   S.renderPct = cur && pct ? { job: cur.job, pct: Number(pct) } : null;
-  $("q-line").innerHTML = pct ? `<span class="qbar"><i style="width:${pct}%"></i></span> ${pct}%` : esc(last);
-  if (S.renderPct && S.stem && S.renderPct.job.includes(S.stem)) renderAiStart();
+  $("q-line").innerHTML = pct ? `<span class="qbar"><i style="width:${pct}%"></i></span> ${pct}%` : esc(({master:"Выравниваю звук",verify:"Проверяю готовый файл"})[cur && cur.progress && cur.progress.stage] || last);
+  if (S.stem) renderAiStart();
   $("q-pending").innerHTML = q.pending.map((p) => `<span class="pend" title="${esc(p)}">${esc(jobName(p))}<button type="button" data-cancel="${esc(p)}" aria-label="Убрать ${esc(p)} из очереди">×</button></span>`).join(" ");
   const fail = q.failed[0], ok = q.done[0];
   S.lastFail = fail || null;
@@ -2995,6 +3023,18 @@ function showFailure(f) {
   $("check-body").innerHTML = `<p>Конец журнала задачи — причина обычно в последних строках:</p><pre class="faillog">${esc(log.join("\n") || "журнал пуст")}</pre>`;
   $("check-go").hidden = true; $("check-ai").hidden = false;
   S.checkProblems = [{ title: `задача очереди ${f.job} упала`, items: log.slice(-6) }];
+  if (f.can_retry) {
+    const again = document.createElement("button");
+    again.type = "button"; again.className = "btn"; again.textContent = "Продолжить с готового шага";
+    again.addEventListener("click", async () => {
+      again.disabled = true;
+      try {
+        renderQueue(await api("/api/studio/queue/retry/" + encodeURIComponent(f.job), { method: "POST" }));
+        $("check-dialog").close(); toast("Продолжение в очереди; готовые этапы будут проверены.");
+      } catch (err) { again.disabled = false; toast(err.message, true); }
+    });
+    $("check-body").appendChild(again);
+  }
   $("check-dialog").showModal();
 }
 

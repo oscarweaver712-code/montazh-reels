@@ -19,8 +19,8 @@ Shorts и TikTok или горизонталь для YouTube. Всё счита
 
 ## Быстрый старт
 
-1. **Скачай проект:** на странице репозитория **Code → Download ZIP** и распакуй (репозиторий закрытый —
-   сначала прими приглашение, оно придёт на почту).
+1. **Скачай проект:** на [странице репозитория](https://github.com/oscarweaver712-code/montazh-reels)
+   выбери **Code → Download ZIP** и распакуй архив.
 2. **Установи один раз:** двойной клик по **«1 Установка — Mac.command»** или **«1 Установка — Windows.bat»** — эти файлы
    стоят первыми в папке. Всё ставится само, минут 15–30 (модели качаются из интернета), в конце —
    самопроверка. Если macOS не пускает — правый клик → «Открыть»; если Windows спрашивает про файл
@@ -34,9 +34,8 @@ Shorts и TikTok или горизонталь для YouTube. Всё счита
 на диске и [Codex CLI](https://developers.openai.com/codex) с входом в ChatGPT. На Mac ещё [Homebrew](https://brew.sh), на Windows —
 winget (он есть в Windows 11 и в «App Installer» из Microsoft Store).
 
-1. Прими приглашение в репозиторий на GitHub (придёт на почту), затем скачай проект:
-   `gh repo clone oscarweaver712-code/montazh-reels` или на странице репозитория
-   **Code → Download ZIP**.
+1. Скачай проект командой `gh repo clone oscarweaver712-code/montazh-reels` или выбери
+   **Code → Download ZIP** на [странице репозитория](https://github.com/oscarweaver712-code/montazh-reels).
 2. Двойной клик по установщику: на Mac — `1 Установка — Mac.command` (если macOS не пускает — правый
    клик → «Открыть»), на Windows — `1 Установка — Windows.bat`. Ставит ffmpeg (сборку с libass), Node, uv,
    окружение Python, модели (речь ~1,6 ГБ, лица, маска человека, текст в кадре) и браузер для

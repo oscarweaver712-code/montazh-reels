@@ -428,6 +428,9 @@ def scene(stem: str, variant: str | None = None, seconds: float | None = None) -
     except styles.StyleError as e:
         raise SceneError(f"✗ {e}")
     caps = styles.kit_captions(style) if style else {"mode": "words", "case": "lower"}
+    if director.get("editorial"):
+        cfg = director["editorial"].get("captions", {})
+        caps = {**caps, "mode": cfg.get("mode", "karaoke"), "case": "upper"}
 
     # камера пересчитывается с акцентами режиссёра; полный кадр проверяется ещё раз
     # склейки дубля: камера решается по кускам и не «переезжает» через рез

@@ -150,6 +150,9 @@ class Design:
 
         comp = tokens.get("components") or {}
         cap = comp.get("caption") or {}
+        self.caption_accent = cap.get("accent", "marker")
+        if self.caption_accent not in ("marker", "color"):
+            errs.append("components.caption.accent: marker (плашка) или color (цвет слова без плашки)")
         self.accent_scale = cap.get("accentScale", 1.15)
         if not isinstance(self.accent_scale, (int, float)) or not 1.0 <= self.accent_scale <= 1.6:
             errs.append(f"components.caption.accentScale: 1.0–1.6, а не {self.accent_scale!r}")
@@ -206,8 +209,8 @@ class Design:
         """Что аналитик и критик знают о системе: приёмы системы в форме партитуры и правила словами из DESIGN.md."""
         return "\n".join([
             f"ДИЗАЙН-СИСТЕМА ПРОЕКТА (projects/{self.project}/{FILE} — главнее общих слов про цвет и шрифты выше):",
-            "Сборка сама ставит шрифты, цвета, маркер ключевых слов субтитров и вылеты; ты выбираешь приёмы и слова.",
-            "Акцент системы — градиент из DESIGN.md (маркер, числа, квадраты, штамп); \"red\" у приёмов «Чертежа» (write, "
+            f"Сборка сама ставит шрифты, цвета, акцент субтитров ({self.caption_accent}) и вылеты; ты выбираешь приёмы и слова.",
+            "Акцент системы — градиент из DESIGN.md (числа, квадраты, штамп; плашка субтитров только в режиме marker); \"red\" у приёмов «Чертежа» (write, "
             "hexes, маршрут) — этот же акцент на главном. Одно акцентное пятно за раз. У word \"red\" не ставь.",
             "Приёмы системы (кроме общих):",
             '- {"kind": "hand", "w": [от, до], "text": "тут все ошибаются", "line": true} — пометка рукой над головой, '
@@ -231,11 +234,15 @@ class Design:
         return f'<meta name="{MARK}" content="{html.escape(self.project)}" />'
 
     def captions(self, caps: dict) -> dict:
-        """Субтитры стиля в системе: шрифт роли caption, крем, ключевое слово — маркером акцента, а не цветом."""
+        """Шрифт и цвета проекта; акцент marker по умолчанию, color — слово без плашки."""
         caps = dict(caps)
         caps.update(css_font=self.family("caption"), font_weight=self.fonts["caption"]["weight"],
-                    color=self.colors["text"], highlight=self.colors["text"], marker=True,
+                    color=self.colors["text"],
+                    highlight=self.colors["accent"] if self.caption_accent == "color" else self.colors["text"],
+                    marker=self.caption_accent == "marker",
                     marker_sweep=float(self.sweep), accent_scale=float(self.accent_scale))
+        if self.caption_accent == "color":
+            caps.update(box=False, active_box="")
         return caps
 
     def defs(self) -> str:

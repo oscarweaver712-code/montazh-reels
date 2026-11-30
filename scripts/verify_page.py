@@ -78,7 +78,7 @@ CHECK_JS = r"""
     const duration = parseFloat(root && root.getAttribute("data-duration")) || tl.duration();
     const fps = C.fps;
 
-    // ---- твины, которые трогают прозрачность; остальные (камера — тысячи ключей) не нужны
+    // ---- прозрачность собираем отдельно; движение графики сохраняем для проверок геометрии
     const hasOpacity = (v) => !!v && typeof v === "object" && ("opacity" in v || "autoAlpha" in v);
     const touches = (v) => {
       if (!v) return false;
@@ -97,10 +97,12 @@ CHECK_JS = r"""
         if (!touches(child.vars)) {
           // смаз кадра на склейке (splice) нужен проверке склеек — его не глушим
           const camBlur = child.vars && "filter" in child.vars && child.targets().some((el) => el.classList && el.classList.contains("cam"));
-          // движение сцены (#stage: сплит «Чертежа», отъезд, пролёт) двигает лицо — без него проверка лица видела
-          // человека на старом месте, а лист сплита — «на лице» (19.10.2026)
-          const stage = child.targets().some((el) => el.id === "stage");
-          if (!camBlur && !stage) idle.push(child);
+          // Только тысячи ключей камеры можно выключить: лицо уже дано в её координатах (C.faces).
+          // Остальное двигает видимую геометрию: #stage, перенос надписи, кегль, размер и т. п.
+          // IMG_9529: выключенный tl.set(top) оставлял проверке старую позицию, а рендеру — новую.
+          const targets = child.targets();
+          const camera = targets.length > 0 && targets.every((el) => el.classList && el.classList.contains("cam"));
+          if (camera && !camBlur) idle.push(child);
           continue;
         }
         if (child.timeline) { walk(child.timeline, start); continue; }     // stagger, keyframes
@@ -1077,7 +1079,8 @@ def face_track(project: Path, step: float = 0.25, margin: float = 12.0) -> list:
 
 
 def run_timeline(page_path: Path, fps: int = FPS, timeout: float = 180, zones: list | None = None,
-                 faces: list | None = None, splices: list | None = None, design: dict | None = None) -> dict:
+                 faces: list | None = None, splices: list | None = None, design: dict | None = None,
+                 check_js: str | None = None) -> dict:
     """Прогоняет таймлайн страницы в headless Chrome и возвращает разбор (см. CHECK_JS).
 
     zones — серые зоны площадок [(название, (x0, y0, x1, y1))]: текст в них попадёт в res["grey"].
@@ -1099,7 +1102,7 @@ def run_timeline(page_path: Path, fps: int = FPS, timeout: float = 180, zones: l
     cut = page.rfind("</body>")
     if not n_head or cut < 0:
         raise ValueError(f"{page_path.name}: нет <head> или </body> — это не страница HyperFrames")
-    page = page[:cut] + f"<script>{CHECK_JS}</script>\n" + page[cut:]
+    page = page[:cut] + f"<script>{CHECK_JS if check_js is None else check_js}</script>\n" + page[cut:]
 
     with tempfile.TemporaryDirectory(prefix="reels_verify_page_") as tmp:
         wrapper = Path(tmp) / "page.html"

@@ -381,14 +381,33 @@ def queue_state() -> dict:
             current = json.loads(CURRENT.read_text(encoding="utf-8"))
             current["elapsed"] = round(time.time() - current["started"])
             current["log"] = _tail(QUEUE / "logs" / f"{current['job']}.log", 4)
+            from workflow import parse_progress
+            rows = _tail(QUEUE / "logs" / f"{current['job']}.log", 120)
+            current["progress"] = next((p for line in reversed(rows) if (p := parse_progress(line))), None)
         except (json.JSONDecodeError, KeyError, OSError):
             current = None
     def finished(sub: str) -> list:
         folder = QUEUE / sub
         if not folder.exists():
             return []
-        items = sorted(jobqueue.job_files(folder), key=lambda p: -p.stat().st_mtime)[:8]
-        return [{"job": p.stem, "at": p.stat().st_mtime,
+        other=QUEUE/("failed" if sub=="done" else "done")
+        def finished_at(path):
+            queued_at=path.stat().st_mtime
+            try:return max(queued_at,(QUEUE/"logs"/f"{path.stem}.log").stat().st_mtime)
+            except OSError:return queued_at
+        items = sorted((p for p in jobqueue.job_files(folder)
+                        if p.stem not in pending and p.stem!=(current or {}).get("job") and
+                        (not (other/p.name).exists() or p.stat().st_mtime>(other/p.name).stat().st_mtime)),
+                       key=lambda p: -finished_at(p))[:8]
+        def can_retry(path):
+            try:
+                spec=json.loads(path.read_text(encoding="utf-8"))
+                if path.suffix!=".json" or not isinstance(spec,dict):return False
+                jobqueue.validate_checkpoints(spec.get("steps"),spec.get("checkpoints"))
+                return True
+            except (ValueError,OSError):
+                return False
+        return [{"job": p.stem, "at": finished_at(p), "can_retry":can_retry(p),
                  "log": _tail(QUEUE / "logs" / f"{p.stem}.log", 3) if sub == "failed" else []}
                 for p in items]
     if current:
@@ -418,6 +437,16 @@ def get_queue():
 @router.post("/api/studio/queue/wake")
 def wake_queue():
     return {"started": ensure_runner(), **queue_state()}
+
+
+@router.post("/api/studio/queue/retry/{job}")
+def retry_queue_job(job: str):
+    try:
+        jobqueue.retry(job, queue=QUEUE)
+    except (ValueError, KeyError, OSError) as e:
+        raise HTTPException(409, str(e))
+    ensure_runner()
+    return queue_state()
 
 
 @router.post("/api/studio/queue/cancel/{job}")
@@ -919,6 +948,30 @@ def export_job(stem: str):
     name = f"25-render-{stem}-{version}"
     steps = [["python", "scripts/render_reel.py", stem, "--version", version]]
     return {"job": enqueue(name, steps, title=f"Экспорт {stem} {version}"), "version": version, **queue_state()}
+
+
+@router.post("/api/studio/preview/{stem}")
+def preview_job(stem: str):
+    stem = safe_stem(stem)
+    if _busy(stem):
+        raise HTTPException(409, "Этот ролик сейчас собирается — дождись завершения")
+    if not (ROOT/"studio"/stem/"index.html").is_file():
+        raise HTTPException(409, "Сначала нужен монтаж ролика")
+    name = f"06-preview-{stem}-{int(time.time())}"
+    return {"job":enqueue(name,[["python","scripts/preview.py",stem]],title=f"Короткая проба {stem}"),
+            **queue_state()}
+
+
+@router.get("/api/studio/preview/{stem}")
+def latest_preview(stem: str):
+    stem = safe_stem(stem)
+    files = list((WORK_DIR/stem).glob("preview-*.mp4"))
+    if not files:
+        raise HTTPException(404,"Готовой короткой пробы пока нет")
+    file=max(files,key=lambda p:p.stat().st_mtime).resolve()
+    if not file.is_relative_to((WORK_DIR/stem).resolve()):
+        raise HTTPException(403,"Проба находится за пределами папки ролика")
+    return FileResponse(file,media_type="video/mp4")
 
 
 # ---------------------------------------------------------------- апрув

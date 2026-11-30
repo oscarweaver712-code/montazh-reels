@@ -1464,6 +1464,22 @@ def check_cutaway_rules(report: Report, tmp: Path):
     report.check(len(long_gap) == 1 and not short_gap, "речь без субтитров дольше 3 с ловится, короткий провал — нет",
                  f"долгий: {long_gap}, короткий: {short_gap}")
 
+    # IMG_9529 (12.11): проверка выключала все твины без opacity, в том числе перенос
+    # надписи выше лица. Геометрия должна совпадать с рендером в обе стороны:
+    # заехала на лицо — красный, уехала до появления — чисто.
+    (project / "captions.js").write_text("window.CAPTIONS = [];\n", encoding="utf-8")
+    moving = ('<div id="move-in" class="g" style="left:450px;top:1200px;width:160px;height:70px;">в лицо</div>'
+              '<div id="move-out" class="g" style="left:450px;top:800px;width:160px;height:70px;">выше</div>')
+    movement = ('tl.set("#move-out", {top:300}, 0.1);\n'
+                'tl.set("#move-in, #move-out", {opacity:1}, 0.2);\n'
+                'tl.to("#move-in", {y:-400,duration:0.2,ease:"none"}, 0.3);\n')
+    (project / "index.html").write_text(build_page_safe(kit, "", moving, movement, []), encoding="utf-8")
+    moving_hits = {h["el"] for h in run_timeline(project / "index.html", faces=face).get("faceHits", [])}
+    report.check("#move-in" in moving_hits, "движение без opacity: въезд графики на лицо ловится",
+                 ", ".join(sorted(moving_hits)) or "перекрытие не найдено")
+    report.check("#move-out" not in moving_hits, "движение без opacity: надпись выше лица проходит",
+                 ", ".join(sorted(moving_hits)) or "чисто")
+
 
 def build_page_safe(kit, behind: str, front: str, beats: str, windows: list) -> str:
     return kit.build_page("проверка", 2.0, behind, front, beats, [], windows, cta_at=5.0, cta=False)
@@ -1631,6 +1647,41 @@ def check_plan(report: Report, tmp: Path):
                  "план: годный проходит; пустой раздел, чужой инструмент, висящая плашка, дыра без смены "
                  "и дубль, который не смотрели глазами, — нет",
                  "; ".join(good) if good else ", ".join(k for k, v in caught.items() if not v) or "все шесть пойманы")
+
+
+def check_optional_montage_sounds(report: Report, tmp: Path):
+    """Новый клиент вправе отключить обязательные вжухи; включённая норма остаётся строгой."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import kit
+    import montage
+
+    root = tmp / "optional_sounds"
+    work = root / "work"
+    (work / "OPTIONAL").mkdir(parents=True)
+    take = SimpleNamespace(t=lambda x: x, duration=12.0, fmt="9:16", project="OPTIONAL",
+                           captions=None, style=None, words=[], bloopers=[], jumps=[], splices=[], scenes=[],
+                           splice_punches=lambda **kw: [])
+    optional, required = False, False
+    with temp_projects(root / "projects", "main"), \
+            patch.object(kit, "Take", return_value=take), \
+            patch.object(montage, "ROOT", root), patch.object(montage, "WORK_DIR", work), \
+            patch.object(montage.Montage, "matte_need", return_value=(False, "без вырезки")):
+        m = montage.Montage("OPTIONAL")
+        m.cfg.update(music=False, cta=False, hook_flash=False, soft_sounds=False)
+        try:
+            page = m.build("Прямой разговор", framing=False, cutout=False)
+            optional = 'id="sfx-soft' not in page and (root / "studio/OPTIONAL/index.html").exists()
+        except ValueError:
+            pass
+        m.cfg["soft_sounds"] = True
+        try:
+            m.build("Прямой разговор", framing=False, cutout=False)
+        except ValueError as e:
+            required = "Тихих звуков монтажа" in str(e)
+    report.check(optional and required,
+                 "Montage: отключённая норма звуков не мешает сборке; включённая отклоняет тихую страницу",
+                 f"без нормы {'готово' if optional else 'ОТКАЗ'}, с нормой {'отказ' if required else 'ПРОШЛА'}")
 
 
 def check_events(report: Report, tmp: Path):
@@ -1975,6 +2026,16 @@ def check_score(report: Report):
     report.check(not errs_good and not missed, "партитура: годная проходит, ошибки аналитика ловятся до сборки",
                  f"годная: {'; '.join(errs_good) or 'чисто'}; не поймано: {', '.join(missed) or 'ничего'}")
 
+    clip = {"items": [{"kind": "clip", "w": [1, 5], "name": "example", "push": 1.0}]}
+    report.check(not sc.check(clip, words), "футаж 720p: партитура разрешает показ без дополнительного наезда")
+    bad_push = []
+    for push in (0.9, 1.5, True, "1.0", float("nan")):
+        clip["items"][0]["push"] = push
+        if not any("push" in e for e in sc.check(clip, words)):
+            bad_push.append(repr(push))
+    report.check(not bad_push, "наезд футажа: пустые края, лишний зум и неверный тип запрещены",
+                 ", ".join(bad_push) or "чисто")
+
     early = {"cta": {"w": 33}, "items": []}
     fixed_cta = sc.fix_mechanics(early, words)
     report.check(fixed_cta and not [e for e in sc.check(early, words) if "cta" in e],
@@ -2219,6 +2280,25 @@ def check_design(report: Report, tmp: Path):
         report.check(False, "DESIGN.md Антишколы читается", str(e))
         return
     src = system.path.read_text(encoding="utf-8")
+    # Вкудесник: согласованы жёлтые слова без плашек. Режим проекта не меняет прежнее умолчание marker.
+    color_path = tmp / "ds-color-captions" / "DESIGN.md"
+    color_path.parent.mkdir(parents=True, exist_ok=True)
+    color_path.write_text(src.replace("    accent: marker", "    accent: color", 1), encoding="utf-8")
+    color_system = design.Design(color_path, "color-captions")
+    color_caps = color_system.captions({"mode": "karaoke", "box": True, "active_box": "#000000"})
+    import kit
+    report.check(color_caps.get("marker") is False and color_caps.get("highlight") == color_system.colors["accent"]
+                 and not color_caps.get("box") and not color_caps.get("active_box")
+                 and "ds-mk-fill" not in kit.caption_js(color_caps)
+                 and system.captions({}).get("marker") is True,
+                 "акцент субтитров color: цвет слова без плашки; прежний marker сохранён")
+    color_path.write_text(src.replace("    accent: marker", "    accent: unknown", 1), encoding="utf-8")
+    try:
+        design.Design(color_path, "invalid-caption-accent")
+        bad_caption_accent = False
+    except design.DesignError as exc:
+        bad_caption_accent = "components.caption.accent" in str(exc)
+    report.check(bad_caption_accent, "неизвестный режим акцента субтитров — ошибка с местом")
     broken = {"цвет словом": (src.replace('text: "#F2EBDD"', 'text: "кремовый"'), "colors.text"),
               "нет роли": (src.replace("  hand:\n    fontFamily: Caveat", "  scrawl:\n    fontFamily: Caveat", 1), "typography.hand"),
               "нет файла": (src.replace("src: Caveat-Bold.ttf", "src: Nope-Bold.ttf"), "Nope-Bold.ttf"),
@@ -5795,6 +5875,13 @@ def main():
     section(report, check_long_runs)
     with tempfile.TemporaryDirectory(prefix="reels_selfcheck_") as tmpdir:
         tmp = Path(tmpdir)
+        def check_process(report, tmp):
+            import check_process as process_checks
+            folder = tmp / "process"
+            folder.mkdir()
+            count = process_checks.run(folder)
+            report.check(count >= 25, "общие механизмы процесса и отрицательные пробы")
+        section(report, check_process, tmp)
         section(report, check_gpt_workflow, tmp)
         section(report, check_skill_links, tmp)
         section(report, check_gen_image, tmp)
@@ -5813,6 +5900,7 @@ def main():
         section(report, check_timeline, tmp)
         section(report, check_grey_zones, tmp)
         section(report, check_plan, tmp)
+        section(report, check_optional_montage_sounds, tmp)
         section(report, check_events, tmp)
         section(report, check_blueprint, tmp)
         section(report, check_design, tmp)

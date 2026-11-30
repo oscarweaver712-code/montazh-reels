@@ -55,9 +55,41 @@ class Probe(RuntimeError):
 PROBE_EXIT = 4
 
 
+def preparation_dependencies():
+    # Консервативно: обновление движка/пресетов не должно выдавать прежний дубль за свежий.
+    return sorted((ROOT/"scripts").glob("*.py")) + sorted((ROOT/"presets").rglob("*.json"))
+
+
 def queued(name: str, steps: list, timeout_min: float = 120) -> None:
     """Задача в очередь и ждать её: тяжёлое — только через очередь, по одному процессу на машине."""
-    jobqueue.write_job(name, [shlex.split(s) for s in steps], title=name)        # как jobqueue.py add
+    argv = [shlex.split(s) for s in steps]
+    checkpoints = []
+    for step in argv:
+        if len(step)<3:
+            checkpoints=[];break
+        script, source = Path(step[1]).name, ROOT/step[2]
+        stem=source.stem
+        if script=="transcribe.py":
+            inputs=[source,ROOT/step[1]]
+            outputs=[WORK_DIR/f"{stem}.words.json"]
+        elif script=="prep.py":
+            inputs=[source,ROOT/step[1],WORK_DIR/stem/"edit.json",WORK_DIR/f"{stem}.words.json"]
+            outputs=[WORK_DIR/stem/"aroll.hq.mp4"] if "--hq" in step else [
+                WORK_DIR/stem/"aroll.mp4",WORK_DIR/stem/"aroll.json",WORK_DIR/stem/"aroll.words.json"]
+        elif script=="track.py":
+            inputs=[source,ROOT/step[1]]
+            outputs=[source.with_suffix(".faces.json"),source.with_suffix(".camera.json")]
+        else:
+            checkpoints=[];break
+        actor=source.parent.name if source.stem.startswith("aroll") else source.stem
+        if script!="transcribe.py":
+            owner=projects.of_or_default(actor)
+            inputs += preparation_dependencies()
+            inputs += [p for p in (owner.home.root/"project.json", owner.root/"section.json",
+                                    WORK_DIR/actor/"brief.json") if p.is_file()]
+        checkpoints.append({"inputs":[str(p.relative_to(ROOT)) for p in inputs],
+                            "outputs":[str(p.relative_to(ROOT)) for p in outputs]})
+    jobqueue.write_job(name, argv, title=name, checkpoints=checkpoints or None)
     jobqueue.wake()
     print(f"  → очередь: {name}", flush=True)
     code = jobqueue.wait(name, timeout_min * 60)
@@ -73,10 +105,21 @@ def prepare(stem: str) -> None:
     source = projects.source(stem)
     if not source:
         raise Stop(f"исходника {stem} нет ни в одном input/ проектов")
-    if source.is_dir():
-        # сборка из нескольких видео (scripts/pack.py): отобрать куски — работа режиссёра с глазами, не аналитика
-        raise Stop(f"{stem} — сборка из нескольких видео, ещё не собрана: куски отбирает сессия ИИ (batch.py "
-                   f"--brain или «Запустить ИИ-монтаж» в студии) — pack.py {stem}, pack.json, pack.py {stem} --build")
+    from workflow import read_json
+    built=None
+    pack_config = read_json(WORK_DIR/stem/"pack.json", {})
+    if source.is_dir() or pack_config.get("source") or projects.pack_of(stem) is not None:
+        import pack
+        try:
+            built = pack.load_built(stem)
+        except pack.PackError as e:
+            raise Stop(str(e)) from e
+        if built and built.get("plan")==pack_config.get("pieces"):
+            source = Path(built["file"])
+        else:
+            # Отбор новых кусков — работа режиссёра, а не механического аналитика.
+            raise Stop(f"{stem} — сборка ещё не актуальна: проверить pack.json и выполнить pack.py {stem} --build; "
+                       "новые куски отбирает отдельная сессия ИИ")
     project = projects.of(stem)
     # дубль, забракованный в правилах проекта («IMG_3308 — сорван, не монтировать»), не готовится зря: маска — десятки
     # минут счёта (19.10.2026: автопилот готовил IMG_3308, а аналитик потом нашёл его в п.6 правил)
@@ -86,21 +129,49 @@ def prepare(stem: str) -> None:
             raise Stop(f"в правилах проекта: «{' '.join(sentence.split())[:160]}» — монтаж только по просьбе")
     src = str(source.relative_to(ROOT))
     work = WORK_DIR / stem
-    if not (WORK_DIR / f"{stem}.words.json").exists():
-        queued(f"30-words-{stem}", [f"python scripts/transcribe.py {src}"])
+    from workflow import StageCache
+    cache = StageCache(work / "prepare-state.json")
+    words_inputs = [source]
+    words_outputs = [WORK_DIR / f"{stem}.words.json"]
+    language = project.config.get("language", "ru")
+    previous = cache.state.get("words", {}).get("inputs", {}).get(str(source.resolve()))
+    if built:
+        from workflow import identity
+        if not built.get("file_identity") or not built.get("words_identity") or identity(source)!=built["file_identity"] or identity(words_outputs[0])!=built["words_identity"]:
+            raise Stop("Старая сборка без подтверждения файла и слов: пересобери pack.py --build; новое ASR не требуется")
+        words_inputs.append(work/"pack.built.json")
+    elif previous:
+        from workflow import identity
+        if previous != identity(source):
+            raise Stop("Исходник изменился после распознавания. Новому видео нужно новое имя; старые номера слов не переношу")
+    if not cache.valid("words", words_inputs, words_outputs, language):
+        if not built:
+            queued(f"30-words-{stem}", [f"python scripts/transcribe.py {src}"])
+        cache.remember("words", words_inputs, words_outputs, language)
     if not (work / "edit.json").exists():
         print("  → события дубля: events.py --apply", flush=True)
         subprocess.run([sys.executable, str(ROOT / "scripts" / "events.py"), stem, "--apply"], check=True)
     edit = json.loads((work / "edit.json").read_text(encoding="utf-8"))
     steps = []
-    if not (work / "aroll.json").exists():
+    brief_inputs = [work/"brief.json"] if (work/"brief.json").is_file() else []
+    prep_inputs = [source, work / "edit.json", *words_outputs, *brief_inputs, *preparation_dependencies()]
+    config = project.config
+    prep_outputs = [work / "aroll.json", work / "aroll.mp4", work/"aroll.words.json"]
+    if edit.get("hq"):
+        prep_outputs.append(work / "aroll.hq.mp4")
+    prep_fresh = cache.valid("prep", prep_inputs, prep_outputs, config)
+    if not prep_fresh:
         steps.append(f"python scripts/prep.py {src}")
-    if edit.get("hq") and not (work / "aroll.hq.mp4").exists():
+    if edit.get("hq") and not prep_fresh:
         steps.append(f"python scripts/prep.py {src} --hq")
-    if not (work / "aroll.faces.json").exists() or "python scripts/prep.py" in " ".join(steps):
+    track_inputs = [work / "aroll.mp4", *brief_inputs, *preparation_dependencies()]
+    track_outputs = [work / "aroll.faces.json", work / "aroll.camera.json"]
+    if not prep_fresh or not cache.valid("track", track_inputs, track_outputs, config):
         steps.append(f"python scripts/track.py work/{stem}/aroll.mp4")
     if steps:
         queued(f"20-prep-{stem}", steps)
+        cache.remember("prep", prep_inputs, prep_outputs, config)
+        cache.remember("track", track_inputs, track_outputs, config)
 
 
 def cut_on_windows(stem: str) -> None:

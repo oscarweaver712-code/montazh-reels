@@ -25,7 +25,7 @@ page.py — программу с нуля. Партитура — только 
       {"kind": "timeline", "layout": "split", "until": 56, "marks": [{"label": "IX век", "sub": "Багдад", "w": 43}, …]},
       {"kind": "compass" | "hexes" | "cuboid" | "plot", "w": [i, j], "layout": "…", …параметры приёма blueprint},
       {"kind": "trilat", "w": [55, 89], "sats": [56, 76, 80], "fix": 85, "roam": 71, "sphere": 89, "label": "ты"},
-      {"kind": "clip",   "w": [34, 41], "name": "a_india", "label": "Индия, V век"},     # клип Flow, уже принятый
+      {"kind": "clip",   "w": [34, 41], "name": "a_india", "label": "Индия, V век", "push": 1.0}, # без наезда для 720p
       # приёмы дизайн-системы проекта (projects/<проект>/DESIGN.md, scripts/design.py) — только там, где она есть:
       {"kind": "hand",    "w": [0, 2], "text": "почему соседняя", "line": true},       # пометка рукой над головой
       {"kind": "number",  "w": [30, 34], "at": 32, "text": "2/3", "sub": "шанс, что другая быстрее"},
@@ -75,7 +75,7 @@ KINDS = {
     "cuboid": ({"w"}, {"layout", "dims", "hide"}),
     "plot": ({"w", "ys"}, {"layout", "mark", "xlabel", "ylabel", "label", "hide"}),
     "trilat": ({"w", "sats", "fix"}, {"layout", "roam", "sphere", "label", "hide"}),
-    "clip": ({"w", "name"}, {"label"}),
+    "clip": ({"w", "name"}, {"label", "push"}),
     # фото человека из «Материалов» (work/<имя>/materials/) во весь кадр, несколько — серией (kit.slides)
     "photo": ({"w", "files"}, {"label"}),
     # сток по запросам (24.10.2026): машина находит годный по чёткости и длине (stock.auto), до сборки он становится clip
@@ -221,6 +221,10 @@ def check(score: dict, words: list) -> list:
                     not (isinstance(item.get("fix"), int) and sats[2] <= item["fix"] <= win[1]):
                 errs.append(f"{where}: нужно w[0] ≤ sats по порядку ≤ fix ≤ w[1] — а не w {win}, sats {sats}, "
                             f"fix {item.get('fix')}")
+        if kind == "clip" and "push" in item:
+            push = item["push"]
+            if type(push) not in (int, float) or not 1.0 <= push <= 1.3:
+                errs.append(f"{where}.push: число от 1 до 1.3 (1 — без дополнительного наезда, для исходника 720p)")
         _check_new(kind, item, where, errs, word)
         # надпись — одна строка без переноса: предложение в подписи уходит за кадр (19.10.2026, аналитик IMG_3303:
         # «плоскости теряют даже плотно уложенные круги» вылезла на 785 px). Длиннее — короче или в субтитры
@@ -532,7 +536,8 @@ def build(stem: str, variant: str | None = None, score: dict | None = None) -> s
             elif kind == "strike":
                 _strike(m, pid, item, a, b, start(item.get("at", item["w"][1])))
             elif kind == "clip":
-                m.footage(pid, item["name"], a, round(b - a, 2), label=item.get("label", ""))
+                m.footage(pid, item["name"], a, round(b - a, 2), label=item.get("label", ""),
+                          push=item.get("push", 1.08))
             elif kind == "stock":
                 raise ValueError("сток ещё не найден — analyst.resolve_stock ставит его до сборки")
             elif kind == "photo":

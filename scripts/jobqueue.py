@@ -84,7 +84,7 @@ def next_job() -> Path | None:
 
 
 def write_job(name: str, steps: list, cleanup: list | None = None, title: str = "",
-              queue: Path | None = None) -> Path:
+              queue: Path | None = None, checkpoints: list | None = None) -> Path:
     """Кладёт задачу в очередь. Файл появляется целиком: недописанную обработчик не возьмёт."""
     queue = queue or QUEUE
     if not NAME_RE.fullmatch(name):
@@ -96,10 +96,51 @@ def write_job(name: str, steps: list, cleanup: list | None = None, title: str = 
         raise FileExistsError(f"Задача {name} уже в очереди")
     path = queue / f"{name}.json"
     tmp = queue / f".{name}.json.tmp"
-    tmp.write_text(json.dumps({"title": title, "steps": steps, "cleanup": cleanup or []},
+    spec = {"title": title, "steps": steps, "cleanup": cleanup or []}
+    if checkpoints is not None:
+        validate_checkpoints(steps, checkpoints)
+        spec["checkpoints"] = checkpoints
+    tmp.write_text(json.dumps(spec,
                               ensure_ascii=False, indent=1), encoding="utf-8")
     tmp.replace(path)
     return path
+
+
+def validate_checkpoints(steps, checkpoints):
+    if not isinstance(steps,list) or not steps or any(not isinstance(step,list) or not step or
+            any(not isinstance(word,str) for word in step) for step in steps):
+        raise ValueError("Шаги продолжаемой задачи — непустые списки слов команды")
+    if not isinstance(checkpoints, list) or len(checkpoints) != len(steps):
+        raise ValueError("Для продолжения нужны входы и результаты каждого шага")
+    for row in checkpoints:
+        if not isinstance(row, dict) or not row.get("outputs"):
+            raise ValueError("У продолжаемого шага должны быть обязательные результаты")
+        for key in ("inputs", "outputs"):
+            if not isinstance(row.get(key), list):
+                raise ValueError(f"Этап → {key}: нужен список путей")
+            for value in row[key]:
+                if not isinstance(value, str) or not (ROOT / value).resolve().is_relative_to(ROOT.resolve()):
+                    raise ValueError("Файлы этапа должны находиться внутри проекта")
+        if {str((ROOT/p).resolve()) for p in row["inputs"]} & {str((ROOT/p).resolve()) for p in row["outputs"]}:
+            raise ValueError("Вход и результат продолжаемого этапа должны быть отдельными файлами")
+
+
+def retry(name: str, queue: Path | None = None) -> Path:
+    """Явное продолжение упавшей JSON-задачи. Произвольные старые команды не повторяем."""
+    queue = queue or QUEUE
+    if not NAME_RE.fullmatch(name) or find_job(queue, name):
+        raise ValueError("Неверное имя или задача уже выполняется")
+    old = queue / "failed" / f"{name}.json"
+    if not old.exists():
+        raise ValueError("Такой упавшей задачи нет")
+    spec = json.loads(old.read_text(encoding="utf-8"))
+    if not isinstance(spec,dict):
+        raise ValueError("Продолжаемая задача должна быть JSON-объектом")
+    validate_checkpoints(spec.get("steps"), spec.get("checkpoints"))
+    from workflow import write_json
+    target = queue / old.name
+    write_json(target, spec)
+    return target
 
 
 def program(word: str) -> str:
@@ -245,19 +286,52 @@ def run_job(job: Path, log) -> int:
         spec = json.loads(job.read_text(encoding="utf-8"))
         steps = [split_step(s) if isinstance(s, str) else list(s) for s in spec["steps"]]
         hang = float(spec.get("hang_minutes") or HANG_SECONDS / 60) * 60
+        checkpoints = spec.get("checkpoints")
+        if checkpoints is not None:
+            validate_checkpoints(steps, checkpoints)
     except (json.JSONDecodeError, KeyError, TypeError, ValueError) as e:
         log.write(f"✗ задача {job.name} описана с ошибкой: {e}\n")
         return 2
     code = 0
+    from workflow import StageCache
     try:
-        for step in steps:
+        cache = StageCache(job.parent / "checkpoints" / f"{job.stem}.json")
+    except (ValueError,OSError) as e:
+        log.write(f"✗ не прочитать сохранённые этапы: {e}\n")
+        return 2
+    redo = False
+    try:
+        for index, step in enumerate(steps):
+            key = str(index)
+            row = checkpoints[index] if checkpoints is not None else None
+            inputs = [(ROOT / p).resolve() for p in row["inputs"]] if row else []
+            outputs = [(ROOT / p).resolve() for p in row["outputs"]] if row else []
+            settings = {"argv": step}
+            try:
+                reusable = row and not redo and cache.valid(key, inputs, outputs, settings)
+            except (ValueError,OSError) as e:
+                log.write(f"✗ не проверить актуальность шага: {e}\n")
+                return 2
+            if reusable:
+                log.write(f"✓ шаг {index + 1} уже готов; входы и результаты совпали\n")
+                continue
+            redo = True
             log.write(f"$ {shlex.join(step)}\n")
             log.flush()
             try:
+                from workflow import identities
+                before_inputs=identities(inputs) if row else None
                 began = time.time()
                 code = run_step([program(step[0]), *step[1:]], log, job.stem, hang)
                 if code == 0:
                     note_timing(step, time.time() - began)
+                    if row:
+                        if identities(inputs)!=before_inputs:
+                            raise RuntimeError("Входные файлы изменились во время этапа; результат не считается актуальным")
+                        cache.remember(key, inputs, outputs, settings)
+            except RuntimeError as e:
+                log.write(f"✗ состояние этапа не сохранено: {e}\n")
+                code = 2
             except OSError as e:
                 log.write(f"✗ не запустилось «{step[0]}»: {e}\n")
                 code = 127
@@ -425,6 +499,8 @@ def main():
     add.add_argument("steps", nargs="+", help="шаги — каждый одной строкой: \"python scripts/prep.py projects/<проект>/input/X.MOV\"")
     add.add_argument("--no-wake", action="store_true", help="не будить обработчик")
     sub.add_parser("stop", help="остановить задачу, которая выполняется сейчас")
+    again = sub.add_parser("retry", help="продолжить упавшую задачу с проверенными этапами")
+    again.add_argument("name")
     w = sub.add_parser("wait", help="дождаться задачи: выход 0 — готово, 1 — упала, 2 — нет такой или не дождался")
     w.add_argument("name", help="имя задачи, как в add: 05-render-IMG_3317")
     w.add_argument("--timeout", type=float, default=50, help="минут ждать (по умолчанию 50)")
@@ -440,6 +516,14 @@ def main():
             sys.exit("сейчас ничего не выполняется")
         request_stop(name)
         print(f"✓ попросил остановить {name}: задача упадёт с пометкой «остановлено вручную», очередь пойдёт дальше")
+        return
+    if args.cmd == "retry":
+        try:
+            path = retry(args.name)
+        except (ValueError, KeyError, OSError) as e:
+            sys.exit(f"✗ продолжить нельзя: {e}")
+        wake()
+        print(f"✓ продолжение в очереди: {path.relative_to(ROOT)}")
         return
     if args.cmd == "add":
         try:

@@ -68,7 +68,7 @@ import formats
 import projects
 import numpy as np
 
-from common import WORK_DIR, decode_threads, detect_voice, ffmpeg_bin, ffprobe_bin, probe, require_queue
+from common import ROOT, WORK_DIR, decode_threads, detect_voice, ffmpeg_bin, ffprobe_bin, probe, require_queue
 from cut import MIN_WORD_LAP
 from look import hdr_to_sdr
 from photoclip import PHOTO_TAG
@@ -108,6 +108,9 @@ class PackError(Exception):
 # ---------------------------------------------------------------- где что лежит
 
 def folder(stem: str) -> Path:
+    single = single_source(stem)
+    if single is not None:
+        return single.parent
     try:
         found = projects.pack_of(stem)
     except projects.ProjectError as e:
@@ -119,6 +122,9 @@ def folder(stem: str) -> Path:
 
 
 def clips(stem: str) -> list:
+    single = single_source(stem)
+    if single is not None:
+        return [single]
     return projects.pack_clips(folder(stem))
 
 
@@ -127,7 +133,29 @@ def cache_dir(stem: str) -> Path:
 
 
 def built_path(stem: str) -> Path:
+    if single_source(stem) is not None:
+        out = WORK_DIR/stem/"source"/f"{stem}.mov"
+        out.parent.mkdir(parents=True,exist_ok=True)
+        return out
     return folder(stem).parent / f"{stem}.mov"
+
+
+def single_source(stem: str) -> Path | None:
+    """Явный одиночный источник pack.json. Результат всегда в work/, оригинал не заменяется."""
+    path=WORK_DIR/stem/"pack.json"
+    data=json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    name=data.get("source")
+    if name is None:
+        return None
+    if not isinstance(name,str) or not name.strip():
+        raise PackError("pack.json → source: нужен путь к исходному файлу")
+    source=(ROOT/name).resolve()
+    if not source.is_relative_to(ROOT.resolve()) or not source.is_file() or source.suffix.lower() not in projects.VIDEO_EXT:
+        raise PackError("pack.json → source: нужен существующий видеофайл внутри проекта")
+    target=(WORK_DIR/stem/"source"/f"{stem}.mov").resolve()
+    if source==target:
+        raise PackError("Источник сборки совпал с её результатом; оригинал не заменяю")
+    return source
 
 
 def load_built(stem: str) -> dict | None:
@@ -139,6 +167,13 @@ def load_built(stem: str) -> dict | None:
     out = Path(data.get("file", ""))
     if not out.exists() or out.stat().st_size != data.get("size"):
         return None
+    from workflow import identity
+    if data.get("file_identity") and identity(out)!=data["file_identity"]:
+        raise PackError("Собранный файл изменился после сборки; сначала пересобери pack.py --build")
+    if data.get("words_identity") and identity(WORK_DIR/f"{stem}.words.json")!=data["words_identity"]:
+        raise PackError("Слова сборки изменились; сначала пересобери pack.py --build, исправления текста задаются в director")
+    if any(identity(ROOT/name)!=saved for name,saved in data.get("source_identities",{}).items()):
+        raise PackError("Исходные файлы изменились после сборки: старые расшифровки не переношу на новое видео")
     return data
 
 
@@ -615,6 +650,8 @@ def build(stem: str) -> Path:
     require_queue("сборка из нескольких видео")
     started = time.time()
     files = {c.name: c for c in clips(stem)}
+    from workflow import identity
+    source_identities = {str(p.relative_to(ROOT)) if p.is_relative_to(ROOT) else str(p):identity(p) for p in files.values()}
     language = speech_language(stem, load_edit(stem))
     datas = {name: clip_info(stem, path, language) for name, path in files.items()}
     raw = load_plan(stem)
@@ -708,6 +745,8 @@ def build(stem: str) -> Path:
         shutil.rmtree(tmp, ignore_errors=True)
         part.unlink(missing_ok=True)
 
+    if any(identity(ROOT/name)!=saved for name,saved in source_identities.items()):
+        raise PackError("Исходник изменился во время сборки; результат не считается готовым")
     # слова клипов — на шкалу сборки: транскрипт ролика из них же, без второго прохода whisper (кэш run_transcribe)
     words = remap_clip_words(plan, datas)
     text = " ".join(w["word"] for w in words)
@@ -722,6 +761,8 @@ def build(stem: str) -> Path:
     (WORK_DIR / stem / "pack.built.json").write_text(json.dumps({
         "file": str(out), "size": out.stat().st_size, "fps": FPS, "format": fmt, "width": w, "height": h,
         "duration": acc / FPS, "joins": joins, "cuts": cuts, "plan": raw,
+        "source_identities":source_identities,
+        "file_identity":identity(out),"words_identity":identity(WORK_DIR/f"{stem}.words.json"),
         "beat": beat,
         "pieces": [{k: p[k] for k in ("clip", "start", "end", "speed", "t0", "t1", "frames", "speech", "auto_gain",
                                       "gain", "mute", "fit", "ramp", "hold", "snap", "cams", "switches", "why")}

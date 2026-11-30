@@ -106,6 +106,14 @@ class Montage:
         self.hook_at, self.hook_why = "auto", ""
         self._matte = None
         self.stage_fx = False           # приём fx двигает всю картинку (#stage): пролёт, отъезд
+        self._presenter = None
+
+    def presenter(self, profile: dict):
+        """Общая механика ведущего/круга/титров; содержание и профиль — данные клиента."""
+        if self._presenter is not None:
+            raise ValueError("Профиль ведущего уже применён")
+        import editorial
+        self._presenter = editorial.configure(self, profile)
 
     def matte_need(self) -> tuple:
         """(нужна ли ролику маска, почему) — matte.need: стиль и место над головой. Нет — за спину не ставить."""
@@ -422,7 +430,7 @@ class Montage:
         cta_pop = [kit.audio("cta", "pop", cta_at)] if self.cfg.get("cta", True) and cta_at is not None else []
         self.sounds += kit.soft_track(soft, self.sounds + cta_pop)
         n_soft = sum('id="sfx-soft' in s for s in self.sounds)
-        if n_soft < dur / SOFT_EVERY:
+        if self.cfg.get("soft_sounds") and n_soft < dur / SOFT_EVERY:
             raise ValueError(f"Тихих звуков монтажа {n_soft} на {dur:.0f} с — меньше одного на {SOFT_EVERY:g} с: на странице мало "
                              f"движения (склеек, влётов, линий) — ролик выйдет «мёртвым», добавь удары или m.soft()")
         if self.cfg.get("music"):
@@ -475,6 +483,8 @@ class Montage:
         if self.splits or self.stage_fx:
             import fx
             page = fx.FX(stage=True).finalize(page)          # сцена в обёртке #stage — её двигает сплит
+        if self._presenter is not None:
+            director_extra = {**(director_extra or {}), **self._presenter}
         out = ROOT / f"studio/{tk.project}/index.html"
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(page, encoding="utf-8")
@@ -488,6 +498,12 @@ class Montage:
             director["caption_lanes"] = sorted((director.get("caption_lanes") or []) + lanes)
         path = WORK_DIR / self.stem / f"director{'.' + self.variant if self.variant else ''}.json"
         path.write_text(json.dumps(director, ensure_ascii=False, indent=1), encoding="utf-8")
+        if self._presenter is not None:
+            import compose
+            import editorial
+            compose.compose(self.stem, variant=self.variant)
+            page = editorial.finalize(self, page, director)
+            out.write_text(page, encoding="utf-8")
         print(f"✓ {out.relative_to(ROOT)} · {dur:.1f} с · тихих звуков {n_soft}")
         for note in self.notes:
             print(f"  · {note}")

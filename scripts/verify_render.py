@@ -13,15 +13,17 @@
 """
 import argparse
 import json
+import math
 import re
 import subprocess
 import sys
+from collections import deque
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import formats
-from common import WORK_DIR, ffmpeg_bin, ffprobe_bin, sheet_path
+from common import ROOT, WORK_DIR, ffmpeg_bin, ffprobe_bin, sheet_path
 
 # Пустота у края — это ровный чёрный фон страницы (Y≈16) без единой фактуры. Тёмный стол или
 # штора тоже бывают около 16–20, но в них есть шум и перепады: поэтому смотрим и на разброс.
@@ -89,6 +91,105 @@ def empty_edges(values: list, step: float, black: list) -> tuple:
     holes = [i for i, (y, lo, hi) in enumerate(values) if y < EMPTY_EDGE_Y and hi - lo < EMPTY_EDGE_SPREAD]
     meant = [i for i in holes if any(a - step <= i * step <= b for a, b in black)]
     return [i for i in holes if i not in meant], meant
+
+
+def verify_edges(path: Path, width: int, height: int, fps: float, black: list) -> dict:
+    """Каждый декодированный кадр, постоянная память; сохраняются только первые 12 дефектов."""
+    strips = {"лево": f"6:{height}:0:0", "право": f"6:{height}:{width - 6}:0",
+              "верх": f"{width}:6:0:0", "низ": f"{width}:6:0:{height - 6}"}
+    result = {}
+    for name, crop in strips.items():
+        proc = subprocess.Popen([ffmpeg_bin(), "-v", "error", "-i", str(path), "-an",
+                                 "-vf", f"crop={crop},signalstats,metadata=print:file=-",
+                                 "-f", "null", "-"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                encoding="utf-8", errors="replace")
+        row, frame, count, holes, examples = {}, -1, 0, 0, []
+        errors = deque(maxlen=8)
+        try:
+            for line in proc.stdout:
+                if line.startswith("frame:"):
+                    frame = int(re.search(r"frame:(\d+)", line)[1])
+                m = re.search(r"lavfi.signalstats.(YAVG|YMIN|YMAX)=([\d.]+)", line)
+                if not m:
+                    errors.append(line)
+                    continue
+                row[m[1]] = float(m[2])
+                if all(k in row for k in ("YAVG", "YMIN", "YMAX")):
+                    count += 1
+                    dark = row["YAVG"] < EMPTY_EDGE_Y and row["YMAX"] - row["YMIN"] < EMPTY_EDGE_SPREAD
+                    intended = any(round(a * fps) <= frame < round(b * fps) for a, b in black)
+                    if dark and not intended:
+                        holes += 1
+                        if len(examples) < 12:
+                            examples.append(frame)
+                    row = {}
+        finally:
+            proc.stdout.close()
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        error = "".join(errors)
+        if proc.wait() != 0 or not count:
+            raise RuntimeError(f"Не удалось проверить край «{name}»: {error[-400:]}")
+        result[name] = {"frames": count, "holes": holes, "first_frames": examples}
+    return result
+
+
+def boundary_frames(meta, director):
+    """Кадры вокруг каждого реза, включая соседние вставки внутри одного круга."""
+    n=round(meta["duration"]*30)
+    windows=director.get("circle_windows",[])
+    edges={round(t*30) for pair in windows for t in pair}
+    edges.update(round(t*30) for t in meta.get("scenes",[]))
+    shots=(director.get("editorial") or {}).get("shots",[])
+    edges.update(s[key] for s in shots for key in ("start_frame","end_frame"))
+    samples={0,1,2,n-2,n-1}
+    samples.update(k+j for k in edges for j in (-1,0,1))
+    samples.update(round((a+b)*15) for a,b in windows)
+    samples.update((s["start_frame"]+s["end_frame"])//2 for s in shots)
+    return sorted(k for k in samples if 0<=k<n)
+
+
+def boundary_sheets(video, stem, width, height):
+    """Фактические кадры MP4: начало, все стыки круга/сцен и середины вставок."""
+    import tempfile
+    from PIL import Image, ImageDraw, ImageFont
+    from workflow import read_json, write_json
+    base, _, variant = stem.partition("--")
+    work = WORK_DIR/base
+    meta = read_json(work/"aroll.json")
+    director = read_json(work/(f"director.{variant}.json" if variant else "director.json"), {})
+    frames = boundary_frames(meta,director)
+    dest = work/"export-qc"/Path(video).stem
+    dest.mkdir(parents=True, exist_ok=True)
+    select = "+".join(f"eq(n\\,{k})" for k in frames)
+    font = ImageFont.truetype(str(ROOT/"presets/fonts/Unbounded-ExtraBold.ttf"),12)
+    paths = []
+    with tempfile.TemporaryDirectory(prefix="reels_export_frames_") as folder:
+        folder = Path(folder)
+        subprocess.run([ffmpeg_bin(),"-v","error","-y","-i",str(video),"-vf",
+                        f"select={select},scale=270:-2","-fps_mode","vfr","-q:v","2",str(folder/"frame-%04d.jpg")],check=True)
+        images = sorted(folder.glob("frame-*.jpg"))
+        if len(images)!=len(frames):
+            raise ValueError("Число контрольных изображений не совпало с выбранными кадрами MP4")
+        tile_h = round(height/width*270)
+        for start in range(0,len(frames),12):
+            subset = frames[start:start+12]
+            canvas=Image.new("RGB",(1080,(tile_h+30)*math.ceil(len(subset)/4)),"#151515")
+            draw=ImageDraw.Draw(canvas)
+            for j,k in enumerate(subset):
+                with Image.open(images[start+j]) as im:
+                    canvas.paste(im,((j%4)*270,(j//4)*(tile_h+30)))
+                draw.text(((j%4)*270+5,(j//4)*(tile_h+30)+tile_h+3),f"{k}/30 = {k/30:.3f} c",font=font,fill="white")
+            target=dest/f"contact-{start//12+1}.jpg"
+            canvas.save(target)
+            paths.append(str(target))
+    write_json(dest/"report.json",{"file":str(video),"frames":frames,"sheets":paths})
+    print(f"  · фактические стыки MP4: {len(frames)} кадров, {len(paths)} листов → {dest}")
+    return frames, paths
 
 
 def contact_sheet(path: Path, out: Path, step: float = 2.5, width: int = 1080, height: int = 1920,
@@ -258,12 +359,11 @@ def main():
 
     worst, meant = [], []
     black = black_frames(args.stem)
-    for name, values in edge_lumas(video, width, height, step=1.0):
-        holes, inside = empty_edges(values, 1.0, black)
-        worst.append(f"{name} мин {min(y for y, _, _ in values):.0f}" if values else f"{name} —")
-        if holes:
-            worst.append(f"пусто: {name} на {holes[:5]} с")
-        meant += inside
+    edges = verify_edges(video, width, height, 30, black)
+    for name, row in edges.items():
+        worst.append(f"{name}: {row['frames']} кадров")
+        if row["holes"]:
+            worst.append(f"пусто: {name}, кадры {row['first_frames']}")
     check(not any(w.startswith("пусто") for w in worst), "по краям нет пустых полос", ", ".join(worst))
     if meant:
         print(f"  · чёрный фон по замыслу (director.json → black_frames): {sorted(set(meant))} с")
@@ -286,6 +386,8 @@ def main():
     out.parent.mkdir(parents=True, exist_ok=True)
     sheet = contact_sheet(video, out, width=width, height=height,
                           duration=duration)
+    if args.stem and meta:
+        boundary_sheets(video,args.stem,width,height)
     print(f"  · сетка кадров: {sheet}")
     if failed:
         print(f"\n✗ провалено: {len(failed)} — ролик не отдавать, пока не разберёмся")
